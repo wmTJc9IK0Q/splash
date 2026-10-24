@@ -393,7 +393,19 @@ def main(argv=None):
         # sent while it starts is not lost; it arrives here.
         signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM))
         if args.command == "prepare":
-            upstream.prepare(selection)
+            from server.telemetry import Telemetry
+
+            telemetry = Telemetry.create_from_env()
+            try:
+                if telemetry.tracer is None:
+                    upstream.prepare(selection)
+                else:
+                    with telemetry.tracer.start_as_current_span(
+                        "splash.model.prepare"
+                    ):
+                        upstream.prepare(selection)
+            finally:
+                telemetry.shutdown()
         else:
             kind = installation_kind(selection.link)
             if kind == PACKAGE:

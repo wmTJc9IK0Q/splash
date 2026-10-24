@@ -274,9 +274,14 @@ class Repository:
             why = unreachable
         else:
             try:
-                info = HfApi().model_info(
-                    name, revision=revision, files_metadata=True, timeout=HUB_TIMEOUT
-                )
+                from opentelemetry import trace
+
+                with trace.get_tracer("splash.hub").start_as_current_span(
+                    "splash.hub.resolve"
+                ):
+                    info = HfApi().model_info(
+                        name, revision=revision, files_metadata=True, timeout=HUB_TIMEOUT
+                    )
             except (OSError, httpx.HTTPError) as error:
                 why = reason(error)
             else:
@@ -327,7 +332,12 @@ class Repository:
             return self.paths[name]
         from huggingface_hub import hf_hub_download
 
-        return Path(hf_hub_download(self.name, name, revision=self.revision))
+        from opentelemetry import trace
+
+        with trace.get_tracer("splash.hub").start_as_current_span(
+            "splash.hub.file.download"
+        ):
+            return Path(hf_hub_download(self.name, name, revision=self.revision))
 
     def open(self, name):
         """A binary stream of one file read on demand: reading a GGUF header
@@ -364,14 +374,19 @@ class Repository:
                 f"from {self.name}@{self.revision[:12]}; cached files are reused.",
                 flush=True,
             )
-        path = Path(
-            snapshot_download(
-                self.name,
-                revision=self.revision,
-                allow_patterns=sorted(names),
-                max_workers=4,
+        from opentelemetry import trace
+
+        with trace.get_tracer("splash.hub").start_as_current_span(
+            "splash.hub.download"
+        ):
+            path = Path(
+                snapshot_download(
+                    self.name,
+                    revision=self.revision,
+                    allow_patterns=sorted(names),
+                    max_workers=4,
+                )
             )
-        )
         return {name: path / name for name in names}
 
     def identity(self):

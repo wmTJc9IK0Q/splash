@@ -29,6 +29,7 @@ from . import images as image_input
 from . import json_codec, judgments, serve_options
 from . import protocol as wire
 from . import runtime as engine_runtime
+from . import telemetry as otel_telemetry
 from .api_shapes import (
     anthropic_block,
     anthropic_response,
@@ -76,7 +77,7 @@ from .http_security import (
 )
 from .latency import RequestLatency
 from .metrics import prometheus_metrics, timings_dict, usage_dict
-from .origins import ANY_ORIGIN
+from .origins import ANY_ORIGIN, parse_authority
 from .output import (
     BlockSequencer,
     ReasoningSplitter,
@@ -274,6 +275,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._allow_origin = None
         self._unread_body = 0
         self._last_sse_write = time.monotonic()
+        self._telemetry_span = None
+        self._telemetry_context = None
+        self._telemetry_status = 500
+        self._telemetry_route = "/{unmatched}"
         super().setup()
         self.connection.settimeout(HTTP_IO_TIMEOUT)
 
@@ -349,7 +354,86 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._safe_error(error, log=False)
             return False
+        telemetry = getattr(self.server, "telemetry", None)
+        if telemetry is not None:
+            from opentelemetry import trace
+
+            remote = telemetry.extract_context(dict(self.headers.items()))
+            route = self.route
+            if route.startswith("/v1/responses/"):
+                route = "/v1/responses/{response_id}"
+            elif route.startswith("/v1/models/") and route != "/v1/models":
+                route = "/v1/models/{model_id}"
+            elif route not in POST_ROUTES and route not in {
+                "/", "/index.html", "/favicon.ico", "/health", "/ready",
+                "/status", "/metrics", "/v1/models", "/tokenize",
+                "/apply-template",
+            } and route not in CHAT_ASSETS:
+                route = "/{unmatched}"
+            self._telemetry_context = remote
+            self._telemetry_route = route
+            method = self.command
+            known_methods = {
+                "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH",
+                "POST", "PUT", "QUERY", "TRACE",
+            }
+            method_attribute = method if method in known_methods else "_OTHER"
+            authority, authority_port = parse_authority(self.headers["Host"])
+            attributes = {
+                "http.request.method": method_attribute,
+                "http.route": route,
+                "server.address": authority,
+                "server.port": int(
+                    self.server.server_port
+                    if authority_port is None
+                    else authority_port
+                ),
+                "url.scheme": "http",
+                "network.protocol.version": self.request_version.removeprefix("HTTP/"),
+                "network.transport": "tcp",
+            }
+            if method_attribute == "_OTHER":
+                attributes["http.request.method_original"] = method
+            if self.client_address:
+                attributes["client.address"] = str(self.client_address[0])
+                if len(self.client_address) > 1:
+                    attributes["client.port"] = int(self.client_address[1])
+            name = f"{method_attribute if method_attribute != '_OTHER' else 'HTTP'} {route}"
+            self._telemetry_span = telemetry.start_span(
+                name,
+                context=remote,
+                attributes=attributes,
+                kind=trace.SpanKind.SERVER,
+            )
         return True
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        finally:
+            span = self._telemetry_span
+            if span is not None:
+                status_code = self._telemetry_status
+                if status_code is not None:
+                    span.set_attribute("http.response.status_code", status_code)
+                    if status_code >= 500:
+                        from opentelemetry.trace import Status, StatusCode
+
+                        span.set_attribute("error.type", str(status_code))
+                        span.set_status(Status(StatusCode.ERROR))
+                telemetry = getattr(self.server, "telemetry", None)
+                if telemetry is not None:
+                    telemetry.record_request(
+                        self.command, self._telemetry_route, status_code
+                    )
+                span.end()
+                self._telemetry_span = None
+
+    def send_response(self, code, message=None):
+        self._telemetry_status = code
+        super().send_response(code, message)
+
+
 
     def send_error(self, code, message=None, explain=None):
         # The stdlib's send_error, which answers requests it cannot parse or
@@ -711,12 +795,52 @@ class FrontendHandler(BaseHTTPRequestHandler):
             if route.fieldless and body:
                 raise APIError(400, "this endpoint takes no fields")
         serve = getattr(self, route.method)
-        return serve(body, self.app.request_deadline(body, started_at))
+        response = serve(body, self.app.request_deadline(body, started_at))
+        if (
+            isinstance(response, tuple)
+            and len(response) == 2
+            and hasattr(response[0], "sampling")
+        ):
+            job = response[0]
+            model = body.get("model") or self.app.response_model
+            attributes = {
+                "gen_ai.operation.name": (
+                    "text_completion" if self.route == "/v1/completions" else "chat"
+                ),
+                "gen_ai.provider.name": "splash",
+                "gen_ai.request.model": model,
+                "gen_ai.response.model": self.app.model,
+                "gen_ai.request.max_tokens": job.max_new_tokens,
+                "gen_ai.request.stream": bool(body.get("stream", False)),
+                "gen_ai.request.temperature": job.sampling.temperature,
+                "gen_ai.request.top_p": job.sampling.top_p,
+                "gen_ai.request.top_k": job.sampling.top_k,
+                "gen_ai.request.presence_penalty": job.sampling.presence_penalty,
+                "gen_ai.request.frequency_penalty": job.sampling.frequency_penalty,
+            }
+            if "seed" in body:
+                attributes["gen_ai.request.seed"] = job.seed
+            if job.reasoning is not None and job.reasoning.effort is not None:
+                attributes["gen_ai.request.reasoning.level"] = job.reasoning.effort
+            if job.response_format is not None:
+                attributes["gen_ai.output.type"] = "json"
+            if job.response_previous_id is not None:
+                attributes["gen_ai.request.previous_response.id"] = (
+                    job.response_previous_id
+                )
+            job.gen_ai_attributes = attributes
+        return response
 
     def _generate(self, job, respond, started_at):
         """Submit a prepared generation and answer with its output. The
         request's input bytes stay reserved only for what the job retains."""
         self._body_reservation.retain_for(job)
+        if self._telemetry_span is not None:
+            from opentelemetry import trace
+
+            job.telemetry_context = trace.set_span_in_context(
+                self._telemetry_span, self._telemetry_context
+            )
         self._body_reservation = None
         job.latency = RequestLatency(self.app.latencies, started_at)
         self._submit(job)
@@ -1549,6 +1673,7 @@ class FrontendServer(HTTPServer):
         )
         super().__init__(address, FrontendHandler, bind_and_activate)
         self.app = app
+        self.telemetry = None
 
     def status(self):
         status = self.app.status()
@@ -1727,6 +1852,10 @@ def main():
     server = None
     runtime = None
     backend = None
+    telemetry = None
+    model_load_span = None
+    model_load_token = None
+    otel_context = None
     # A server started in the background from a non-interactive shell inherits
     # SIGINT as ignored and Python then leaves it alone; install both stop
     # signals explicitly so scripts and supervisors can interrupt it.
@@ -1752,6 +1881,15 @@ def main():
             allowed_origins=args.allowed_origin,
         )
         server.server_bind()
+        telemetry = otel_telemetry.Telemetry.create_from_env()
+        server.telemetry = telemetry
+        from opentelemetry import context as otel_context, trace
+
+        model_load_span = telemetry.start_span("splash.model.load")
+        model_load_token = otel_context.attach(
+            trace.set_span_in_context(model_load_span)
+        )
+        model_tracer = trace.get_tracer("splash.model")
         if ANY_ORIGIN in args.allowed_origin and args.api_key is None:
             print_status(
                 "Warning · --allowed-origin '*' without --api-key lets every web "
@@ -1763,30 +1901,36 @@ def main():
         # Nothing reads `held`: it keeps the assembly held until the server
         # exits, so that no installation collects the assembly its tokenizer
         # and engines, a relaunched one too, serve.
-        model_root, held = assembly.hold(Path(args.model_root))
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_root / "tokenizer", local_files_only=True, trust_remote_code=False
-        )
-        validate_tokenizer(tokenizer)
-        thinking_end = thinking_end_tokens(tokenizer, args.thinking_end_text)
-        chat_templates = ChatTemplates(tokenizer)
+        with model_tracer.start_as_current_span("splash.model.assembly.acquire"):
+            model_root, held = assembly.hold(Path(args.model_root))
+        with model_tracer.start_as_current_span("splash.model.tokenizer.load"):
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_root / "tokenizer", local_files_only=True, trust_remote_code=False
+            )
+            validate_tokenizer(tokenizer)
+            thinking_end = thinking_end_tokens(tokenizer, args.thinking_end_text)
+        with model_tracer.start_as_current_span("splash.model.templates.initialize"):
+            chat_templates = ChatTemplates(tokenizer)
         print_status(f"Chat template · {chat_templates.describe()}")
-        runtime = engine_runtime.MultiplexedRuntime(
-            _native_command(args, model_root),
-            relaunch_command=lambda first: _native_command(
-                args, model_root, first.max_context_tokens
-            ),
-            startup_timeout=NATIVE_START_TIMEOUT,
-            pending_limit=args.queue_size,
-        )
-        backend = NativeBackend(
-            runtime,
-            tokenizer,
-            request_logger=print_request,
-            thinking_end=thinking_end,
-        )
-        if not runtime.wait_ready():
-            raise engine_runtime.EngineUnhealthy("native runtime did not become ready")
+        with model_tracer.start_as_current_span("splash.model.engine.start"):
+            runtime = engine_runtime.MultiplexedRuntime(
+                _native_command(args, model_root),
+                relaunch_command=lambda first: _native_command(
+                    args, model_root, first.max_context_tokens
+                ),
+                startup_timeout=NATIVE_START_TIMEOUT,
+                pending_limit=args.queue_size,
+            )
+            backend = NativeBackend(
+                runtime,
+                tokenizer,
+                request_logger=print_request,
+                thinking_end=thinking_end,
+            )
+            if not runtime.wait_ready():
+                raise engine_runtime.EngineUnhealthy(
+                    "native runtime did not become ready"
+                )
         readiness = runtime.readiness
         # The engine serves --max-context as given, and without it a context
         # the native window holds.
@@ -1820,6 +1964,12 @@ def main():
             vision=readiness.vision,
         )
         server.app = app
+        backend.telemetry = telemetry
+        telemetry.start_status_observer(server.status)
+        otel_context.detach(model_load_token)
+        model_load_token = None
+        model_load_span.end()
+        model_load_span = None
         server.server_activate()
         address = f"http://{args.host}:{server.server_port}"
         context = (
@@ -1860,6 +2010,13 @@ def main():
                 backend.close()
         finally:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if model_load_span is not None:
+                if model_load_token is not None and otel_context is not None:
+                    otel_context.detach(model_load_token)
+                model_load_span.end()
+            telemetry = getattr(server, "telemetry", None) if server is not None else None
+            if telemetry is not None:
+                telemetry.shutdown()
             if server is not None:
                 server.server_close()
 

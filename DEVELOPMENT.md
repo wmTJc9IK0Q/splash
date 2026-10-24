@@ -1550,6 +1550,35 @@ per-request cloning; it does not include generation-time masks. The
 definitions still contribute tokens to the prompt; saving their JSON alone
 cannot avoid model prefill.
 
+#### OpenTelemetry spans
+
+Setting `OTEL_EXPORTER_OTLP_ENDPOINT` enables standard OTLP traces and metrics.
+HTTP request spans use the stable [OpenTelemetry HTTP semantic conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/):
+names are the method and low-cardinality route, with method, route, status,
+server/client network addresses and ports, URL scheme and protocol version.
+Server spans mark 5xx responses as errors; 4xx responses retain the HTTP server
+convention's unset span status.
+
+Generation spans use the current [GenAI inference semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md),
+which are still in Development. Their names use the operation and model, with
+provider, requested/served models, effective token limit and sampling settings,
+streaming mode, reasoning level, total and cached input usage, output token
+usage, finish reason, response ID and time to first streamed token when
+available. `gen_ai.usage.cache_read.input_tokens` includes the matched prefix
+and KV tokens deduplicated beyond that prefix on completed generations;
+`splash.cache.matched_prefix_tokens` and
+`splash.cache.deduplicated_tokens` expose that breakdown. On cancellation or an
+early error, only a known matched-prefix count is reported. Cached input remains
+included in `gen_ai.usage.input_tokens`, as required by the convention. These
+spans represent Splash's outgoing request to its native inference process, so
+they have CLIENT kind and are children of the incoming HTTP SERVER span.
+
+No prompt or response content, arbitrary headers, user-agent, or credentials
+are recorded. The request's client IP is included in the HTTP span; treat trace
+data accordingly. Model preparation and server loading spans are documented
+above; preparation and serving run in separate processes, so they appear as
+separate traces. `OTEL_TRACES_EXPORTER=none` disables traces.
+
 Exact-prefix caching reuses model work while the server runs, and across
 restarts with `--persistent-cache` ([persistent cache](#persistent-cache)).
 Text requests also reuse tokenized history at literal message-end boundaries

@@ -466,12 +466,16 @@ def prepare(selection):
         except (models.ModelError, OSError) as error:
             print(f"Reinstalling {selection.model}: {error}", flush=True)
     installed_commit = installed and installed["sources"]["target"]["revision"]
-    target = hub.Repository.resolve(
-        selection.repo_id,
-        selection.revision,
-        installation=selection.link,
-        installed=installed_commit,
-    )
+    from opentelemetry import trace
+
+    tracer = trace.get_tracer("splash.model")
+    with tracer.start_as_current_span("splash.model.resolve.target"):
+        target = hub.Repository.resolve(
+            selection.repo_id,
+            selection.revision,
+            installation=selection.link,
+            installed=installed_commit,
+        )
     if installed is None and "manifest.json" in target.files:
         with hub.as_model_errors(f"cannot install {selection.model}"):
             manifest = models.read_json(target.file("manifest.json"))
@@ -582,31 +586,38 @@ def _install(selection, repo, installed, draft=None):
     selection link. draft is the draft's repository as this start resolved
     it, or None to resolve it here, asking the Hub only when it answered for
     repo."""
-    # Every Hub request (header reads, downloads) happens here.
+    from opentelemetry import trace
+
+    tracer = trace.get_tracer("splash.model")
     with (
         hub.as_model_errors(f"cannot install {selection.model}"),
         tempfile.TemporaryDirectory(prefix="splash-target-") as scratch,
     ):
-        target = inspect_target(
-            repo, selection.variant, selection.language_only, Path(scratch)
-        )
+        with tracer.start_as_current_span("splash.model.inspect_target"):
+            target = inspect_target(
+                repo, selection.variant, selection.language_only, Path(scratch)
+            )
         if draft is None:
-            draft = _resolve_draft(target.family, selection, installed, repo)
-        draft, files = _draft(target, installed, draft)
+            with tracer.start_as_current_span("splash.model.resolve.draft"):
+                draft = _resolve_draft(target.family, selection, installed, repo)
+        with tracer.start_as_current_span("splash.model.prepare_draft"):
+            draft, files = _draft(target, installed, draft)
         print(
             f"Installing {selection.model} as {target.family.name} ({target.format}); "
             f"draft {draft.name}; "
             f"vision {'disabled' if selection.language_only else 'enabled'}.",
             flush=True,
         )
-        downloaded = repo.download(set(target.files.values()))
+        with tracer.start_as_current_span("splash.model.download.target"):
+            downloaded = repo.download(set(target.files.values()))
     files |= {path: downloaded[name] for path, name in target.files.items()}
-    publish(
-        selection.models_root,
-        selection.link,
-        assembly_record(selection.model, target, repo, draft),
-        files,
-    )
+    with tracer.start_as_current_span("splash.model.publish"):
+        publish(
+            selection.models_root,
+            selection.link,
+            assembly_record(selection.model, target, repo, draft),
+            files,
+        )
 
 
 def assembly_record(model, target, repo, draft):

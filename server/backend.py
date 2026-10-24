@@ -185,12 +185,73 @@ class Job:
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
     latency: RequestLatency | None = None
+    telemetry_context: object | None = None
+    inference_span: object | None = None
+    gen_ai_attributes: dict = field(default_factory=dict)
 
     @property
     def may_call_tools(self):
         """Whether the output may call a tool: tools are offered under a
         choice other than none."""
         return self.tool_policy is not None and bool(self.tool_policy.schemas)
+
+
+def _finish_inference_span(job, *, result=None, error=None):
+    """Record GenAI semantic outcome attributes and end a generation span."""
+    span = job.inference_span
+    if span is None:
+        return
+    prefix_tokens = job.cache.matched_tokens
+    cache_known = job.cache.status != "unknown"
+    completed = result is not None and result.reason != "cancelled"
+    if completed:
+        span.set_attribute("gen_ai.usage.input_tokens", result.prompt_tokens)
+        span.set_attribute("gen_ai.usage.output_tokens", result.completion_tokens)
+        finish_reason = result.reason
+        deduplicated_tokens = result.cache.deduplicated_tokens
+        if cache_known:
+            span.set_attribute("splash.cache.matched_prefix_tokens", prefix_tokens)
+            span.set_attribute(
+                "splash.cache.deduplicated_tokens", deduplicated_tokens
+            )
+        cache_read_tokens = prefix_tokens + deduplicated_tokens
+        if cache_read_tokens:
+            span.set_attribute(
+                "gen_ai.usage.cache_read.input_tokens", cache_read_tokens
+            )
+        if job.public_id:
+            span.set_attribute("gen_ai.response.id", job.public_id)
+        if job.reasoning_tokens:
+            span.set_attribute(
+                "gen_ai.usage.reasoning.output_tokens", job.reasoning_tokens
+            )
+        if (
+            job.gen_ai_attributes.get("gen_ai.request.stream")
+            and result.start_to_first_token_ms > 0
+        ):
+            span.set_attribute(
+                "gen_ai.response.time_to_first_chunk",
+                result.start_to_first_token_ms / 1000,
+            )
+    else:
+        finish_reason = "error"
+        if cache_known:
+            span.set_attribute("splash.cache.matched_prefix_tokens", prefix_tokens)
+            if prefix_tokens:
+                span.set_attribute(
+                    "gen_ai.usage.cache_read.input_tokens", prefix_tokens
+                )
+        if error is not None:
+            code = getattr(error, "code", None)
+            span.set_attribute("error.type", code or type(error).__name__)
+            if code != "request_cancelled":
+                from opentelemetry.trace import Status, StatusCode
+
+                span.set_status(Status(StatusCode.ERROR))
+    span.set_attribute("gen_ai.response.finish_reasons", [finish_reason])
+    span.set_attribute("splash.inference.cache.status", job.cache.status)
+    span.end()
+    job.inference_span = None
 
 
 class CallbackStreamer:
@@ -749,6 +810,19 @@ class NativeBackend:
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None:
+            from opentelemetry import trace
+
+            attributes = dict(job.gen_ai_attributes)
+            operation = attributes.get("gen_ai.operation.name", "chat")
+            model = attributes.get("gen_ai.request.model", "unknown")
+            job.inference_span = telemetry.start_span(
+                f"{operation} {model}",
+                context=job.telemetry_context,
+                attributes=attributes,
+                kind=trace.SpanKind.CLIENT,
+            )
         # The engine copies the pixels at admission; only the frame written
         # below needs them, and the job lives until the response ends.
         job.image_pixels = b""
@@ -777,16 +851,9 @@ class NativeBackend:
         with self.lock:
             if self.closing:
                 state.detach()
-                job.events.put(
-                    (
-                        "error",
-                        APIError(
-                            503,
-                            "server is shutting down",
-                            "server_shutdown",
-                        ),
-                    )
-                )
+                error = APIError(503, "server is shutting down", "server_shutdown")
+                job.events.put(("error", error))
+                _finish_inference_span(job, error=error)
                 return
             self.active[job.request_id] = state
         try:
@@ -816,7 +883,9 @@ class NativeBackend:
                 ):
                     # Not admitted: refused as a request arriving now would be.
                     refusal = self.refusal()
-                job.events.put(("error", refusal or self._api_error(error)))
+                error = refusal or self._api_error(error)
+                job.events.put(("error", error))
+                _finish_inference_span(job, error=error)
 
     def _detach_locked(self, state):
         state.detach()
@@ -969,6 +1038,10 @@ class NativeBackend:
             # before close() acquires the state lock remains a normal result.
             result = None
             error = APIError(503, "server is shutting down", "server_shutdown")
+        telemetry = getattr(self, "telemetry", None)
+        if telemetry is not None and result is not None:
+            telemetry.record_cache_outcome(result.cache.status == "hit")
+        _finish_inference_span(job, result=result, error=error)
         self._record(job, result=result, error=error)
         job.events.put(("error", error) if error else ("done", result))
 
@@ -1085,6 +1158,7 @@ class NativeBackend:
                     stranded.append(state)
             for state in stranded:
                 error = APIError(503, "server is shutting down", "server_shutdown")
+                _finish_inference_span(state.job, error=error)
                 self._record(state.job, error=error)
                 state.job.events.put(("error", error))
             self.finalizer_queue.put(None)
