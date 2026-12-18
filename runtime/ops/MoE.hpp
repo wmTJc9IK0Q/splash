@@ -100,6 +100,9 @@ struct MoeShape final {
   uint32_t upSoftcap = 0;
   // At least one layer uses trellis experts (ops/MoE.cpp addTrellisExperts).
   bool trellisExperts = false;
+  // The rank of a runtime adapter's shared-expert updates, whose trellis passes fold B (A x) into their shared
+  // tiles (ops/MoE.cpp addTrellisExperts); 0 without one. Sizes the grouped rows' t (MoeScratch::loraT).
+  uint32_t sharedLoraRank = 0;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     // Experts of an intermediate width that fills 64-column tiles, and a
@@ -345,6 +348,8 @@ struct MoeWorkspace final {
   uint64_t inputScalesBytes = 0;
   uint64_t groupedCodesBytes = 0;
   uint64_t groupedScalesBytes = 0;
+  // A trellis block's shared-expert LoRA: the grouped rows' t = A x, bf16 (ops::lora::rowsBytes).
+  uint64_t loraTBytes = 0;
   bool operator==(const MoeWorkspace &) const = default;
 };
 
@@ -381,6 +386,9 @@ struct MoeScratch final {
   metal::MetalBuffer inputScales;
   metal::MetalBuffer groupedCodes;
   metal::MetalBuffer groupedScales;
+  // A trellis block's shared-expert LoRA (addTrellisExperts): the grouped rows' t = A x of its gate and up, side by
+  // side, or of its down, bf16, which the rotations store and the passes add B t of. Empty without one.
+  metal::MetalBuffer loraT;
 };
 
 // Each scratch buffer with the workspace field that sizes it, in field order.
@@ -389,7 +397,7 @@ struct MoeScratchField final {
   uint64_t MoeWorkspace::*bytes;
   const char *name;
 };
-inline constexpr std::array<MoeScratchField, 14> kMoeScratchFields{{
+inline constexpr std::array<MoeScratchField, 15> kMoeScratchFields{{
     {&MoeScratch::selectedExperts, &MoeWorkspace::selectedExpertsBytes, "MoE selected experts"},
     {&MoeScratch::routingWeights, &MoeWorkspace::routingWeightsBytes, "MoE routing weights"},
     {&MoeScratch::tileDescriptors, &MoeWorkspace::tileDescriptorsBytes, "MoE tile descriptors"},
@@ -404,6 +412,7 @@ inline constexpr std::array<MoeScratchField, 14> kMoeScratchFields{{
     {&MoeScratch::inputScales, &MoeWorkspace::inputScalesBytes, "MoE input scales"},
     {&MoeScratch::groupedCodes, &MoeWorkspace::groupedCodesBytes, "MoE grouped codes"},
     {&MoeScratch::groupedScales, &MoeWorkspace::groupedScalesBytes, "MoE grouped scales"},
+    {&MoeScratch::loraT, &MoeWorkspace::loraTBytes, "MoE shared-expert LoRA t"},
 }};
 static_assert(sizeof(MoeWorkspace) == kMoeScratchFields.size() * sizeof(uint64_t) &&
               sizeof(MoeScratch) == kMoeScratchFields.size() * sizeof(metal::MetalBuffer),

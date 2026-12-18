@@ -245,6 +245,35 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
   return b;
 }
 
+// A runtime adapter's shared-expert updates at a test's rank: the shared projections carry bf16 A and B, and the
+// shape's rank sizes the passes' t (MoeScratch::loraT). The factors carry no scale, which the passes add as they
+// are (addTrellisExperts).
+constexpr uint32_t kLoraRank = 16;
+void attachSharedLora(metal::MetalBackend &backend, Block &block) {
+  block.shape.sharedLoraRank = kLoraRank;
+  std::mt19937 random(13);
+  const auto number = [&] { return test::floatToBf16((int(random() % 201) - 100) * .002f); };
+  const uint32_t hidden = block.shape.hiddenSize, width = block.weights.gate.shared.outputSize;
+  const auto update = [&](uint32_t inputs, uint32_t outputs, const QuantizedSegment &segment,
+                          Projection &projection) {
+    const metal::MetalBuffer a = test::sharedBuffer(backend, uint64_t{kLoraRank} * inputs * 2);
+    const metal::MetalBuffer b = test::sharedBuffer(backend, uint64_t{outputs} * kLoraRank * 2);
+    auto *ap = static_cast<uint16_t *>(a.contents());
+    for (uint64_t i = 0; i < a.sizeBytes() / sizeof(uint16_t); ++i) ap[i] = number();
+    auto *bp = static_cast<uint16_t *>(b.contents());
+    for (uint64_t i = 0; i < b.sizeBytes() / sizeof(uint16_t); ++i) bp[i] = number();
+    BlockWeights weights;
+    weights.segments.push_back(segment);
+    projection = Projection(outputs, inputs, std::move(weights));
+    projection.lora = ProjectionLora{kLoraRank, 1, QuantizedSegment::rows(GGUF_FMT_BF16, kLoraRank, inputs, a),
+                                     {ProjectionLora::Segment{b, 0}}};
+  };
+  update(hidden, width, block.weights.gate.shared, block.weights.sharedGateProjection);
+  update(hidden, width, block.weights.up.shared, block.weights.sharedUpProjection);
+  update(width, hidden, block.weights.down.shared, block.weights.sharedDownProjection);
+  block.weights.sharedLora = true;
+}
+
 // A step's stages against the reference, each from what the stage before it stored, so that a stage's bound is its
 // own arithmetic's. For every grouped row, in its tile's expert's slot:
 // - the gate/up rotation: the rotated row (`gathered`) is H (D x) / sqrt(K) of the route's row of the step within
@@ -257,11 +286,15 @@ MoeBuffers buffersFor(metal::MetalBackend &backend, const MoePlan &plan, uint32_
 // - the down: as the gate and up, of the stored down rotation.
 // Then each row of the step is its residual plus its routes' stored down rows times their weights, within half a
 // bf16 step and the rounding of that fp32 sum. A verify lane's first and last rows route their shared expert alone.
+// An adapter's shared expert: its shared rows' gate, up and down carry B t of the rotations' stored t = A x
+// (tGu the gate/up rotation's, MoeScratch::loraT the down's), and the reference adds the same.
 void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, const std::vector<uint16_t> &gathered,
-                 const std::string &label) {
+                 const std::string &label, const std::vector<uint16_t> &tGu = {}) {
   const MoeShape shape = plan.shape();
   const BlockMoeWeights &w = block.weights;
   const uint32_t hidden = shape.hiddenSize, width = w.gate.shared.outputSize, routes = shape.routesPerToken();
+  const bool lora = w.sharedLora;
+  const uint32_t rank = lora ? w.sharedGateProjection.lora.rank : 0;
   const auto *input = static_cast<const uint16_t *>(b.input.contents());
   const auto *residual = static_cast<const uint16_t *>(b.residual.contents());
   const auto *selected = static_cast<const uint32_t *>(b.scratch.selectedExperts.contents());
@@ -276,6 +309,24 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
   const auto *rotatedDown = static_cast<const uint16_t *>(b.scratch.groupedInput.contents());
   const auto *down = static_cast<const uint16_t *>(b.scratch.expertOutput.contents());
   const auto accumulation = [](uint32_t k) { return 8 * kEpsilon * std::sqrt(k / 24.0); };
+  // One t = A x of the reference's against the rotation's stored bf16 row, bounded by the accumulation of the
+  // dot's terms, as the passes' outputs are.
+  const auto verifyT = [&](const ProjectionLora &lora, const uint16_t *got, const std::vector<double> &x,
+                           const std::string &what) {
+    const uint32_t inputs = static_cast<uint32_t>(x.size());
+    const auto *a = static_cast<const uint16_t *>(lora.a.plane0.contents());
+    std::vector<double> want(rank), squares(rank);
+    for (uint32_t r = 0; r < rank; ++r) {
+      for (uint32_t k = 0; k < inputs; ++k) {
+        const double term = double(test::bf16ToFloat(a[size_t{r} * inputs + k])) * x[k];
+        want[r] += term;
+        squares[r] += term * term;
+      }
+    }
+    block.worst = std::max(block.worst, compare(got, want,
+                                                [&](size_t i) { return accumulation(inputs) * std::sqrt(squares[i]); },
+                                                what));
+  };
   std::vector<double> rss;
   uint32_t grouped = 0;
   for (uint32_t t = 0; t < count[0]; ++t) {
@@ -295,16 +346,42 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
               label + ": a grouped row is not its route's");
       const std::string row = label + ": grouped row " + std::to_string(g);
       double slack = 0;
-      const auto x = rotate(valuesAt(input + size_t{route / routes} * hidden, hidden),
-                            signsOf(tensor(w.gate), slot, width), w.gate.routed.rotIn, slack);
+      const std::vector<double> rawX = valuesAt(input + size_t{route / routes} * hidden, hidden);
+      const auto x = rotate(rawX, signsOf(tensor(w.gate), slot, width), w.gate.routed.rotIn, slack);
       static_cast<void>(compare(gathered.data() + size_t{g} * hidden, x, [&](size_t) { return slack; },
                                 row + "'s gate/up rotation"));
+      if (lora && shared) {
+        const auto *tg = tGu.data() + size_t{g} * 2 * rank;
+        verifyT(w.sharedGateProjection.lora, tg, rawX, row + "'s gate t");
+        verifyT(w.sharedUpProjection.lora, tg + rank, rawX, row + "'s up t");
+      }
       const std::vector<double> stored = valuesAt(gathered.data() + size_t{g} * hidden, hidden);
       for (uint32_t part = 0; part < 2; ++part) {
-        const auto want = project(block.decoded, tensor(part ? w.up : w.gate), slot, width, stored, factor(part), rss);
+        auto want = project(block.decoded, tensor(part ? w.up : w.gate), slot, width, stored, factor(part), rss);
+        std::vector<double> corrRms(width, 0);
+        if (lora && shared) {
+          // An adapter's shared expert: the pass added B t of the rotation's stored t for the row.
+          const ProjectionLora &update = part ? w.sharedUpProjection.lora : w.sharedGateProjection.lora;
+          const auto *bm = static_cast<const uint16_t *>(update.segments[0].b.contents());
+          const auto *t = tGu.data() + size_t{g} * 2 * rank + part * rank;
+          for (uint32_t i = 0; i < width; ++i) {
+            double corr = 0, squares = 0;
+            for (uint32_t r = 0; r < rank; ++r) {
+              const double term =
+                  double(test::bf16ToFloat(bm[size_t{i} * rank + r])) * test::bf16ToFloat(t[r]);
+              corr += term;
+              squares += term * term;
+            }
+            want[i] += corr;
+            corrRms[i] = std::sqrt(squares);
+          }
+        }
         block.worst = std::max(
             block.worst, compare(gateUp + (size_t{g} * 2 + part) * width, want,
-                                 [&](size_t i) { return accumulation(hidden) * rss[i] + kEpsilon * std::abs(want[i]); },
+                                 [&](size_t i) {
+                                   return accumulation(hidden) * rss[i] + kEpsilon * std::abs(want[i]) +
+                                          accumulation(rank) * corrRms[i];
+                                 },
                                  row + (part ? "'s up" : "'s gate")));
       }
       // silu(gate) * up of the stored outputs, and what its bf16 rounding may differ by.
@@ -318,16 +395,42 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
         product[i] = test::bf16ToFloat(test::floatToBf16(float(exact)));
         if (low != high) either += test::ulpBf16(float(exact));
       }
+      if (lora && shared) {
+        // The down rotation stored the row's t = A x of the stored product.
+        verifyT(w.sharedDownProjection.lora,
+                static_cast<const uint16_t *>(b.scratch.loraT.contents()) + size_t{g} * rank, product,
+                row + "'s down t");
+      }
       const uint32_t block512 = w.down.routed.rotIn;
       const auto rotated = rotate(product, signsOf(tensor(w.down), slot, hidden), block512, slack);
       slack += either / std::sqrt(double(block512));
       static_cast<void>(compare(rotatedDown + size_t{g} * width, rotated, [&](size_t) { return slack; },
                                 row + "'s down rotation"));
-      const auto want = project(block.decoded, tensor(w.down), slot, hidden,
-                                valuesAt(rotatedDown + size_t{g} * width, width), factor(2), rss);
+      auto want = project(block.decoded, tensor(w.down), slot, hidden,
+                          valuesAt(rotatedDown + size_t{g} * width, width), factor(2), rss);
+      std::vector<double> corrRms(hidden, 0);
+      if (lora && shared) {
+        // An adapter's shared expert: the pass added B t of the rotation's stored t for the row.
+        const ProjectionLora &update = w.sharedDownProjection.lora;
+        const auto *bm = static_cast<const uint16_t *>(update.segments[0].b.contents());
+        const auto *t = static_cast<const uint16_t *>(b.scratch.loraT.contents()) + size_t{g} * rank;
+        for (uint32_t i = 0; i < hidden; ++i) {
+          double corr = 0, squares = 0;
+          for (uint32_t r = 0; r < rank; ++r) {
+            const double term = double(test::bf16ToFloat(bm[size_t{i} * rank + r])) * test::bf16ToFloat(t[r]);
+            corr += term;
+            squares += term * term;
+          }
+          want[i] += corr;
+          corrRms[i] = std::sqrt(squares);
+        }
+      }
       block.worst = std::max(
           block.worst, compare(down + size_t{g} * hidden, want,
-                               [&](size_t i) { return accumulation(width) * rss[i] + kEpsilon * std::abs(want[i]); },
+                               [&](size_t i) {
+                                 return accumulation(width) * rss[i] + kEpsilon * std::abs(want[i]) +
+                                        accumulation(rank) * corrRms[i];
+                               },
                                row + "'s down"));
     }
   }
@@ -360,26 +463,31 @@ void checkStages(const Block &block, const MoeBuffers &b, const MoePlan &plan, c
 }
 
 // The step of `rows` rows (verify lanes of 16 rows when `verified`) on the plan selectMoe gives, every tile on the
-// staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile): its
-// dispatches, and its stages against the reference (checkStages). Returns the step's expert tiles' live rows.
+// staged instances when `staged` (MoeConfig::trellisStaged, the plan of a device without the matrix tile), and of
+// a shared expert under an adapter's updates when `lora` (attachSharedLora): its dispatches, and its stages against
+// the reference (checkStages). Returns the step's expert tiles' live rows.
 std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, uint32_t rows, bool verified,
-                            bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt) {
+                            bool staged = false, std::optional<MoeExpertTile> expertTile = std::nullopt,
+                            bool lora = false) {
+  Block work = block;
+  if (lora) attachSharedLora(backend, work);
   const auto calibration = KernelCalibration::of(backend.capabilities());
   const StepKind step = verified || rows <= kMaximumDecodeTileRows ? StepKind::Decode : StepKind::Prefill;
   MoeConfig config =
-      selectMoe(calibration, Int8Activations::On, step, block.shape, block.weights.router.formatId, rows);
+      selectMoe(calibration, Int8Activations::On, step, work.shape, work.weights.router.formatId, rows);
   require(config.trellisStaged == !calibration.projection.matrixSplits,
           "a trellis block stages its weights where the device has no matrix tile");
   if (staged) config.trellisStaged = true;
   if (expertTile) config.expertTile = *expertTile;
-  const MoePlan plan = MoE::plan(block.shape, rows, config);
+  const MoePlan plan = MoE::plan(work.shape, rows, config);
   require(plan.tileRows() >= 16 && !config.narrowRows && !config.int8Passes && !config.chainedPasses,
           "a trellis block's plan gathers onto 16-row tiles at least");
   MoeBuffers b = buffersFor(backend, plan, verified ? rows / 16 : 0);
   const std::string label =
-      std::to_string(rows) + (verified ? " verified rows" : " rows") + (config.trellisStaged ? " staged" : "");
+      std::to_string(rows) + (verified ? " verified rows" : " rows") + (config.trellisStaged ? " staged" : "") +
+      (lora ? " shared-expert LoRA" : "");
   metal::CommandGraph graph;
-  test::addMoeStep(graph, b, block.weights, plan);
+  test::addMoeStep(graph, b, work.weights, plan);
   const auto steps = graph.dispatches();
   const auto named = [&](const std::string &name) {
     const auto at = std::find_if(steps.begin(), steps.end(), [&](const auto &d) { return d.pipelineName == name; });
@@ -396,19 +504,23 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   const auto rotateDown = named("moe_trellis_rotate_b512");
   const auto g = paramsOf<MoeTrellisRotateParams>(gather), d = paramsOf<MoeTrellisRotateParams>(rotateDown);
   require(g.source == MOE_TRELLIS_GATHER && d.source == MOE_TRELLIS_SWIGLU && g.projection == 0 &&
-              d.projection == 2 && g.width == block.shape.hiddenSize &&
+              d.projection == 2 && g.width == work.shape.hiddenSize &&
               d.width == 512 && gather.buffers[6].buffer.sameView(b.scratch.groupedInput) &&
               rotateDown.buffers[0].buffer.sameView(b.scratch.expertIntermediate),
           label + ": wrong trellis rotations");
   const auto p = paramsOf<MoeTrellisPassParams>(gateUp), q = paramsOf<MoeTrellisPassParams>(down);
+  require(g.shared_lora == (lora ? 1u : 0u) && d.shared_lora == g.shared_lora && p.shared_lora == g.shared_lora &&
+              q.shared_lora == g.shared_lora && (!lora || (g.rank == kLoraRank && p.rank == kLoraRank)),
+          label + (lora ? ": a shared-expert LoRA flags its rotations and passes with its rank"
+                        : ": ordinary trellis blocks keep their shared expert in the trellis passes"));
   require(p.projection == 0 &&
               q.projection == 2 &&
-              p.routed_code == block.weights.gate.routed.trellisCode && p.shared_code == TrellisT6 &&
-              q.routed_code == block.weights.down.routed.trellisCode && q.shared_code == TrellisT5 &&
+              p.routed_code == work.weights.gate.routed.trellisCode && p.shared_code == TrellisT6 &&
+              q.routed_code == work.weights.down.routed.trellisCode && q.shared_code == TrellisT5 &&
               p.sums_offset == g.sums_offset && q.sums_offset == d.sums_offset &&
               gateUp.threadsPerThreadgroup.x == trellis_tile_threads(config.trellisStaged) &&
               gateUp.threadgroups.x == 2 * 512 / TRELLIS_OUTPUT_BLOCK &&
-              down.threadgroups.x == block.shape.hiddenSize / TRELLIS_OUTPUT_BLOCK &&
+              down.threadgroups.x == work.shape.hiddenSize / TRELLIS_OUTPUT_BLOCK &&
               gateUp.indirectThreadgroups.buffer.sameView(b.scratch.tileCount) &&
               gateUp.addresses.buffers == block.weights.chunks.planes() &&
               gateUp.buffers[11].buffer.sameView(b.scratch.expertIntermediate) &&
@@ -427,12 +539,20 @@ std::vector<uint32_t> check(metal::MetalBackend &backend, const Block &block, ui
   const std::vector<uint16_t> gathered(static_cast<const uint16_t *>(b.scratch.groupedInput.contents()),
                                        static_cast<const uint16_t *>(b.scratch.groupedInput.contents()) +
                                            b.scratch.groupedInput.sizeBytes() / 2);
+  // The gate/up rotation's t for the shared rows, before the down rotation stores over it.
+  std::vector<uint16_t> tGu;
+  if (lora) {
+    tGu.resize(b.scratch.loraT.sizeBytes() / sizeof(uint16_t));
+    std::memcpy(tGu.data(), b.scratch.loraT.contents(), b.scratch.loraT.sizeBytes());
+  }
   static_cast<void>(backend.submitCommandAsync(std::span(steps).subspan(first)).wait());
-  checkStages(block, b, plan, gathered, label);
+  checkStages(work, b, plan, gathered, label, tGu);
   const auto *count = static_cast<const uint32_t *>(b.scratch.tileCount.contents());
   const auto *tiles = static_cast<const MoeTileDescriptor *>(b.scratch.tileDescriptors.contents());
   std::vector<uint32_t> live;
   for (uint32_t t = 0; t < count[0]; ++t) live.push_back(tiles[t].rows);
+  // The checks ran on the copy (which carries the attached adapter), so its worst returns to the caller's block.
+  block.worst = std::max(block.worst, work.worst);
   return live;
 }
 
@@ -580,6 +700,9 @@ void checkRefusals(metal::MetalBackend &backend) {
   BlockMoeWeights small = block.weights;
   small.down.shared.rotIn = 256;
   refuses(small, "one rotation block a pass", "routed and shared downs of other rotation blocks");
+  BlockMoeWeights bare = block.weights;
+  bare.sharedLora = true;
+  refuses(bare, "one rank and one segment", "a shared-expert LoRA without its updates");
 }
 } // namespace
 
@@ -594,6 +717,12 @@ int main(int argc, char **argv) {
     // chunks on 32- and 64-row tiles whatever its calibration picks: tiles of one to four fragments.
     const Block small = makeBlock(backend, 1024, 8, 2, TrellisT3, TrellisT4, 7);
     const Block wide = makeBlock(backend, 2048, 16, 4, TrellisT3p5, TrellisT3, 11);
+    // An adapter's shared expert runs inside the trellis passes: the rotations store its t, the passes add B t,
+    // and checkStages verifies both against the reference.
+    static_cast<void>(check(backend, small, 1, false, false, std::nullopt, true));
+    static_cast<void>(check(backend, small, 33, false, false, std::nullopt, true));
+    static_cast<void>(check(backend, small, 3, false, true, std::nullopt, true));
+    static_cast<void>(check(backend, wide, 7, false, false, std::nullopt, true));
     uint32_t fragments[5] = {};
     for (const auto &[block, rows, verified] :
          {std::tuple{&small, 1u, false}, std::tuple{&small, 2u, false}, std::tuple{&small, 3u, false},
