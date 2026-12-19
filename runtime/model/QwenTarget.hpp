@@ -137,15 +137,20 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // and formats (ops::moeInt8Experts), and resident (RuntimeGeometry::from).
   bool moeInt8Experts = false;
   bool moeTrellisExperts = false;
-  // Whether a runtime LoRA adapter updates a block's shared expert, which the
-  // target then runs as a dense FFN beside the MoE passes on scratch rows of
-  // its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp).
+  // Whether a runtime LoRA adapter updates a block's shared expert: an affine
+  // block's target runs it as a dense FFN beside the MoE passes on scratch
+  // rows of its own (Qwen4ExpTarget::addPrefillExperts, model/LoraAdapter.hpp),
+  // a trellis block's passes fold it into their shared tiles (addTrellisExperts).
   bool sharedExpertLora = false;
+  // The rank of that adapter's shared-expert updates, which size the trellis
+  // passes' t (MoeShape::sharedLoraRank).
+  uint32_t sharedLoraRank = 0;
   // The blocks' shape as their plans take it.
   [[nodiscard]] ops::MoeShape moeShape() const noexcept {
     ops::MoeShape shape = moeBlockShape();
     shape.int8Experts = moeInt8Experts;
     shape.trellisExperts = moeTrellisExperts;
+    shape.sharedLoraRank = sharedLoraRank;
     return shape;
   }
   // The target layer ids whose rows the DFlash2 draft reads, ascending.
