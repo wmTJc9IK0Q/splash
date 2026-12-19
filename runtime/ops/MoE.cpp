@@ -421,11 +421,17 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
     const uint32_t k = p.routed.inputSize;
     constexpr uint32_t warps = MOE_TRELLIS_LORA_THREADS / 32;
     const uint32_t values = (projection == 0 ? 2 : 1) * rank;
-    graph.add("moe_trellis_lora_t",
+    // Decode's few shared rows are latency-bound in the warp-per-value kernel; there, split the width across
+    // simdgroups (bit-identical, 2.3x on the isolated GEMV). Prefill's many rows keep the warp-per-value kernel, as
+    // the dense path reserves its few-row kernel for decode.
+    const bool ksplit = plan.rows() < 64;
+    graph.add(ksplit ? "moe_trellis_lora_t_ksplit" : "moe_trellis_lora_t",
               {input, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, la0, la1, scratch.loraT},
               MoeTrellisRotateParams{k, p.shared.outputSize, shape.experts, 1u, rank, floorSlots, chunkSlots,
                                      projection, MOE_TILES_ALL, shape.routesPerToken(), source, 0},
-              {tiles, tileRows, (values + warps - 1) / warps}, {MOE_TRELLIS_LORA_THREADS, 1, 1});
+              {tiles, tileRows, (values + warps - 1) / warps},
+              ksplit ? metal::DispatchSize{MOE_TRELLIS_LORA_KSPLITS * 32, 1, 1}
+                     : metal::DispatchSize{MOE_TRELLIS_LORA_THREADS, 1, 1});
   };
   const metal::MetalBuffer downA = sharedLora ? weights.sharedDownProjection.lora.a.plane0 : spare,
                         downB = sharedLora ? weights.sharedDownProjection.lora.segments[0].b : spare;

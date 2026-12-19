@@ -182,6 +182,64 @@ kernel void moe_trellis_lora_t(device const bfloat *input [[buffer(0)]],
   if (tid % 32 == 0) lora_t[uint(row) * values + v] = bfloat(total);
 }
 
+// The decode-only variant of moe_trellis_lora_t: the same 8 values per threadgroup (grid.z), but the threadgroup's
+// MOE_TRELLIS_LORA_KSPLITS simdgroups split the width instead of one warp taking a whole value, so each lane walks
+// only width / KSPLITS / 32 inputs and the partials meet in threadgroup memory. At decode's few shared rows the
+// warp-per-value kernel is latency-bound on its long k loop; splitting the width across simdgroups cut the isolated
+// GEMV 2.3x, bit-identically. Prefill keeps the warp-per-value kernel above, as the dense path likewise reserves its
+// few-row kernel for decode. Every early return and the v loop's break are threadgroup-uniform, so the reduction's
+// barrier is never reached by a partial threadgroup. Grid and params match moe_trellis_lora_t;
+// MOE_TRELLIS_LORA_KSPLITS * 32 threads.
+[[max_total_threads_per_threadgroup(MOE_TRELLIS_LORA_KSPLITS * 32)]]
+kernel void moe_trellis_lora_t_ksplit(device const bfloat *input [[buffer(0)]],
+                                      device const MoeTileDescriptor *tiles [[buffer(1)]],
+                                      device const uint *tile_count [[buffer(2)]],
+                                      device const uint *grouped_routes [[buffer(3)]],
+                                      device const bfloat *lora_a0 [[buffer(4)]],
+                                      device const bfloat *lora_a1 [[buffer(5)]],
+                                      device bfloat *lora_t [[buffer(6)]],
+                                      constant MoeTrellisRotateParams &p [[buffer(7)]],
+                                      uint3 group [[threadgroup_position_in_grid]],
+                                      uint sg [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.x;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  if (group.y >= tile.rows || tile.expert < p.experts) return;
+  const uint row = tile.first_row + group.y;
+  constexpr uint SPLITS = MOE_TRELLIS_LORA_KSPLITS;
+  const uint32_t values = (p.projection == 0 ? 2 : 1) * p.rank;
+  const uint32_t v0 = group.z * 8;
+  const uint routed = p.source == MOE_TRELLIS_GATHER ? uint(grouped_routes[row] / p.routes_per_row) : 0u;
+  threadgroup float parts[SPLITS * 8];
+  const uint32_t kStart = sg * p.width / SPLITS, kEnd = (sg + 1) * p.width / SPLITS;
+  for (uint32_t v = 0; v < 8; ++v) {
+    const uint32_t vi = v0 + v;
+    if (vi >= values) break;
+    device const bfloat *a = p.projection == 0 && vi >= p.rank ? lora_a1 + (vi - p.rank) * p.width
+                                                               : lora_a0 + vi * p.width;
+    float sum = 0;
+    for (uint32_t k = kStart + lane; k < kEnd; k += 32) {
+      float xv;
+      if (p.source == MOE_TRELLIS_GATHER) {
+        xv = float(input[routed * p.width + k]);
+      } else {
+        device const bfloat *gate = input + uint(row) * 2 * p.width + k, *up = gate + p.width;
+        xv = float(bfloat(splash_silu(float(gate[0])) * float(up[0])));
+      }
+      sum += float(a[k]) * xv;
+    }
+    const float total = simd_sum(sum);
+    if (lane == 0) parts[sg * 8 + v] = total;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0 && lane < 8 && v0 + lane < values) {
+    float acc = 0;
+    for (uint32_t s = 0; s < SPLITS; ++s) acc += parts[s * 8 + lane];
+    lora_t[uint(row) * values + v0 + lane] = bfloat(acc);
+  }
+}
+
 // An expert pass's threadgroup: its output block's 128 columns as eight 16-column strips (trellis_strip_sums) in
 // trellis_tile_parts(Staged) K parts, as the dense tile's. Its memory: the sums of one fragment's rows,
 // [row][K part * 128 + column], and, Staged, each simdgroup's stage of a unit's 16 x 64 weights, which the lanes store
