@@ -5,6 +5,8 @@
 // moe_trellis_lora_t's threadgroup size: the shared expert's t = A x runs a warp per value of a shared row, so the
 // launch and the kernel's warp count agree on this one number.
 #define MOE_TRELLIS_LORA_THREADS 256u
+// The decode-only t kernel splits the width across this many simdgroups, 32 lanes each.
+#define MOE_TRELLIS_LORA_KSPLITS 32u
 
 // The oQh expert passes of a MoE block (ops/MoE.cpp addTrellisExperts, kernels/shared/trellis_moe.metal). A routed
 // expert's tensor of projection z (0 gate, 1 up, 2 down) lies in its slot of the chunk region z
