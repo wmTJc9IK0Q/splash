@@ -748,6 +748,10 @@ int main(int argc, char **argv) {
       for (const auto &[block, rows] : {std::pair{&small, 33u}, std::pair{&small, 129u}, std::pair{&small, 420u},
                                         std::pair{&wide, 48u}, std::pair{&wide, 200u}, std::pair{&coarse, 100u}})
         static_cast<void>(check(backend, *block, rows, false, false, MoeExpertTile::M32, false, true));
+      // The same wide tiles under an adapter: the passes' finish lambda adds B t on the wide strips too.
+      for (const auto &[block, rows] : {std::pair{&small, 33u}, std::pair{&small, 129u}, std::pair{&small, 420u},
+                                        std::pair{&wide, 48u}, std::pair{&wide, 200u}, std::pair{&coarse, 100u}})
+        static_cast<void>(check(backend, *block, rows, false, false, MoeExpertTile::M32, true, true));
     }
     // Every tile on the staged instances, as a device without the matrix tile runs them, in every code: tiles of at most
     // GGUF_COLUMN_ROWS rows, on column sums, and of each 8 rows up to 32, whose fragments end in one of 8 or of 16.

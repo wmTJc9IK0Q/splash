@@ -398,8 +398,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
   // A pass of `p` (and `second`, the up beside the gate): its codes, function constants GGUF_CONSTANT_FORMAT0-2
   // (passFormats).
   const bool staged = plan.configuration().trellisStaged;
-  // The wide pass adds no shared-expert LoRA B t; an adapter's block runs the narrow variants.
-  const bool wide = plan.configuration().trellisWide && !sharedLora;
+  const bool wide = plan.configuration().trellisWide;
   const std::string kernel =
       std::string("moe_trellis_pass_") + (wide ? "w" : staged ? "sm" : "m") + std::to_string(tileRows);
   const auto pass = [&](const BlockExpertProjection &p, const BlockExpertProjection &second, uint32_t projection,
