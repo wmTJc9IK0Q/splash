@@ -357,9 +357,11 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   const Qwen4Scratch &h = step.scratch;
   const auto &ffn = applications_[index]->ffn;
   ops::MoE::addExpertOutputs(step.graph, step.ffn, ffn, *step.moe);
-  if (ffn.sharedLora) {
-    // Use the ordinary dense projections for the adapted expert. Replace
-    // its grouped rows before the router applies the scalar gate, once.
+  if (ffn.sharedLora && !ffn.gate.routed.isTrellis()) {
+    // An affine block's adapted shared expert runs the ordinary dense
+    // projections, replacing its grouped rows before the router applies the
+    // scalar gate, once. A trellis block's passes fold the correction into
+    // their shared tiles themselves (ops/MoE.cpp addTrellisExperts).
     linear(step).addSwiGlu(step.graph, {&ffn.sharedGateProjection, &ffn.sharedUpProjection, &ffn.sharedDownProjection},
                            {step.ffn.input, h.sharedGate, h.sharedInter, step.buffers.linearScratch},
                            h.zeros, h.branch, step.rows);
@@ -667,11 +669,13 @@ void includeFamilyProjections(QwenTargetGeometry &geometry, const Qwen4ExpWeight
       geometry.include(layer.ple->key);
       geometry.include(layer.ple->value);
     }
-    // A runtime LoRA adapter's external shared FFN runs these projections
-    // beside the MoE passes (addPrefillExperts); register them like the
-    // hyper mixes so their plans calibrate.
+    // A runtime LoRA adapter's shared FFN: an affine block's runs these
+    // projections beside the MoE passes (addPrefillExperts), a trellis block's
+    // passes fold them into their shared tiles (addTrellisExperts). Register
+    // them like the hyper mixes so their plans calibrate.
     if (layer.ffn.sharedLora) {
       geometry.sharedExpertLora = true;
+      geometry.sharedLoraRank = layer.ffn.sharedGateProjection.lora.rank;
       geometry.include(layer.ffn.sharedGateProjection);
       geometry.include(layer.ffn.sharedUpProjection);
       geometry.include(layer.ffn.sharedDownProjection);

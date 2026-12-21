@@ -6,6 +6,7 @@
 #include "metal/abi/TrellisMoe.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
+#include "ops/Lora.hpp"
 #include "ops/Trellis.hpp"
 
 #include <algorithm>
@@ -85,6 +86,25 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
     if (hidden % TRELLIS_OUTPUT_BLOCK || intermediate % TRELLIS_OUTPUT_BLOCK)
       throw std::invalid_argument("Trellis MoE experts take whole output blocks");
   }
+  if (trellis && weights.sharedLora) {
+    // An adapter's shared expert runs inside the passes (addTrellisExperts): the passes add B (A x) to their
+    // shared tiles, so the updates hold one rank and one segment per projection, taking their inputs.
+    const ProjectionLora &gate = weights.sharedGateProjection.lora, &up = weights.sharedUpProjection.lora,
+                      &down = weights.sharedDownProjection.lora;
+    if (!gate || !up || !down || gate.rank != up.rank || up.rank != down.rank || gate.slots != 1 || up.slots != 1 ||
+        down.slots != 1)
+      throw std::invalid_argument("a shared expert's LoRA holds one rank and one segment per projection");
+    if (gate.a.inputSize != hidden || up.a.inputSize != hidden || down.a.inputSize != intermediate)
+      throw std::invalid_argument("a shared expert's LoRA takes its projection's inputs");
+    requireBytes(gate.a.plane0, uint64_t{gate.rank} * hidden * sizeof(uint16_t), "shared expert LoRA gate A");
+    requireBytes(up.a.plane0, uint64_t{up.rank} * hidden * sizeof(uint16_t), "shared expert LoRA up A");
+    requireBytes(down.a.plane0,
+                 uint64_t{down.rank} * intermediate * sizeof(uint16_t), "shared expert LoRA down A");
+    requireBytes(gate.segments[0].b, uint64_t{intermediate} * gate.rank * sizeof(uint16_t),
+                 "shared expert LoRA gate B");
+    requireBytes(up.segments[0].b, uint64_t{intermediate} * up.rank * sizeof(uint16_t), "shared expert LoRA up B");
+    requireBytes(down.segments[0].b, uint64_t{hidden} * down.rank * sizeof(uint16_t), "shared expert LoRA down B");
+  }
   if (weights.chunks.empty()) throw std::invalid_argument("MoE routed experts have no chunks");
   if (!weights.chunks.checkedFor(weights.slots, weights.gate.routed, weights.up.routed, weights.down.routed))
     throw std::invalid_argument("MoE expert chunks were checked for another block");
@@ -126,7 +146,11 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows, cons
           int8Passes ? gguf_prefill_int8_table_bytes(shape.hiddenSize, rows) : 0,
           int8Passes ? gguf_prefill_int8_scale_bytes(shape.hiddenSize, rows) : 0,
           int8Passes ? gguf_prefill_int8_table_bytes(widest, routes) : 0,
-          int8Passes ? gguf_prefill_int8_scale_bytes(widest, routes) : 0};
+          int8Passes ? gguf_prefill_int8_scale_bytes(widest, routes) : 0,
+          // A trellis block's shared-expert LoRA: the grouped rows' t = A x (addTrellisExperts).
+          shape.trellisExperts && shape.sharedLoraRank
+              ? lora::rowsBytes(trellisGroupedRows(shape, rows, tileRows), 2 * shape.sharedLoraRank)
+              : 0};
 }
 
 // The shape's compiled routing (MoeShape::compiledRouting).
@@ -328,7 +352,9 @@ void addGather(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoeP
 // gate and up from there into expertIntermediate ([grouped row][gate, then up]), silu(gate) * up rotated in the
 // experts' down input signs into groupedInput, and the down into expertOutput, which the combine reads; each pass's
 // tensors are its routed and shared experts' (metal/abi/TrellisMoe.h) and its rows' block sums follow its rows
-// (trellisGroupedBytes). The passes run over all of a streamed block's experts after its load, on its load slots.
+// (trellisGroupedBytes). The passes run over all of a streamed block's experts after its load, on its load slots. An
+// adapter's shared expert runs inside them: the rotations store its shared rows' t = A x (MoeScratch::loraT), the
+// passes add B t to their shared tiles.
 void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
                        const MoePlan &plan) {
   const MoeShape shape = plan.shape();
@@ -338,14 +364,29 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
   const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
   const uint64_t rows = trellisGroupedRows(shape, plan.rows(), tileRows);
   const auto sumsOffset = [&](uint32_t k) { return static_cast<uint32_t>((rows * k * 2 + 15) / 16 * 16); };
+  // The shared expert's updates' factors carry the module's scale (ProjectionLora), which the passes add as they
+  // are; validate() checked the updates' shape and sizes. Without an adapter the rotations' and passes' LoRA
+  // bindings take a buffer no tile reads.
+  const bool sharedLora = weights.sharedLora;
+  const uint32_t rank = sharedLora ? weights.sharedGateProjection.lora.rank : 0;
+  const metal::MetalBuffer spare = scratch.tileDescriptors;
+  metal::MetalBuffer a0 = spare, a1 = spare, b0 = spare, b1 = spare;
+  if (sharedLora) {
+    requireBytes(scratch.loraT, lora::rowsBytes(rows, 2 * rank), "shared expert LoRA t");
+    a0 = weights.sharedGateProjection.lora.a.plane0;
+    a1 = weights.sharedUpProjection.lora.a.plane0;
+    b0 = weights.sharedGateProjection.lora.segments[0].b;
+    b1 = weights.sharedUpProjection.lora.segments[0].b;
+  }
   const auto rotate = [&](const metal::MetalBuffer &input, const BlockExpertProjection &p, uint32_t projection,
                           uint32_t source) {
     const uint32_t k = p.routed.inputSize, block = p.routed.rotIn;
     graph.add("moe_trellis_rotate_b" + std::to_string(block),
               {input, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, slots, p.shared.plane1,
                scratch.groupedInput},
-              MoeTrellisRotateParams{k, p.shared.outputSize, shape.experts, floorSlots, chunkSlots, projection,
-                                     MOE_TILES_ALL, shape.routesPerToken(), source, sumsOffset(k)},
+              MoeTrellisRotateParams{k, p.shared.outputSize, shape.experts, sharedLora ? 1u : 0u, rank, floorSlots,
+                                     chunkSlots, projection, MOE_TILES_ALL, shape.routesPerToken(), source,
+                                     sumsOffset(k)},
               {k / block, tiles, tileRows}, {trellis_rotation_threads(block), 1, 1});
     graph.addresses(weights.chunks.planes());
   };
@@ -354,15 +395,16 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
   const bool staged = plan.configuration().trellisStaged;
   const std::string kernel = std::string("moe_trellis_pass_") + (staged ? "s" : "") + "m" + std::to_string(tileRows);
   const auto pass = [&](const BlockExpertProjection &p, const BlockExpertProjection &second, uint32_t projection,
-                        const metal::MetalBuffer &output, size_t grid) {
+                        const metal::MetalBuffer &output, size_t grid, const metal::MetalBuffer &loraB0,
+                        const metal::MetalBuffer &loraB1) {
     const uint32_t n = p.shared.outputSize, tensors = projection == 0 ? 2 : 1;
     graph.add(kernel,
               {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, slots, weights.expertScales,
                p.shared.plane0, p.shared.plane1, p.shared.meta, second.shared.plane0, second.shared.plane1,
-               second.shared.meta, output},
-              MoeTrellisPassParams{p.routed.inputSize, n, shape.experts, p.routed.trellisCode, p.shared.trellisCode,
-                                   floorSlots, chunkSlots, MOE_TILES_ALL, p.routed.rotIn,
-                                   sumsOffset(p.routed.inputSize), projection},
+               second.shared.meta, output, loraB0, loraB1, sharedLora ? scratch.loraT : spare},
+              MoeTrellisPassParams{p.routed.inputSize, n, shape.experts, sharedLora ? 1u : 0u, rank,
+                                   p.routed.trellisCode, p.shared.trellisCode, floorSlots, chunkSlots, MOE_TILES_ALL,
+                                   p.routed.rotIn, sumsOffset(p.routed.inputSize), projection},
               {tensors * n / TRELLIS_OUTPUT_BLOCK, tiles, 1}, metal::IndirectGrid{scratch.tileCount, grid},
               {trellis_tile_threads(staged), 1, 1});
     const uint32_t low = std::min(p.routed.trellisCode, p.shared.trellisCode),
@@ -370,10 +412,29 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
     graph.specialize(std::array<uint32_t, 3>{low, high, high});
     graph.addresses(weights.chunks.planes());
   };
+  // The shared expert's t = A x (moe_trellis_lora_t): the gate/up's from the step's rows, the down's from the
+  // gate/up pass's stored silu(gate) * up, into the passes' lora_t. The rotations no longer carry it.
+  const auto loraT = [&](const metal::MetalBuffer &input, const BlockExpertProjection &p,
+                         const metal::MetalBuffer &la0, const metal::MetalBuffer &la1, uint32_t projection,
+                         uint32_t source) {
+    if (!sharedLora) return;
+    const uint32_t k = p.routed.inputSize;
+    constexpr uint32_t warps = MOE_TRELLIS_LORA_THREADS / 32;
+    const uint32_t values = (projection == 0 ? 2 : 1) * rank;
+    graph.add("moe_trellis_lora_t",
+              {input, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes, la0, la1, scratch.loraT},
+              MoeTrellisRotateParams{k, p.shared.outputSize, shape.experts, 1u, rank, floorSlots, chunkSlots,
+                                     projection, MOE_TILES_ALL, shape.routesPerToken(), source, 0},
+              {tiles, tileRows, (values + warps - 1) / warps}, {MOE_TRELLIS_LORA_THREADS, 1, 1});
+  };
+  const metal::MetalBuffer downA = sharedLora ? weights.sharedDownProjection.lora.a.plane0 : spare,
+                        downB = sharedLora ? weights.sharedDownProjection.lora.segments[0].b : spare;
   rotate(buffers.input, weights.gate, 0, MOE_TRELLIS_GATHER);
-  pass(weights.gate, weights.up, 0, scratch.expertIntermediate, offsetof(MoeTileCount, gate_up_grid));
+  loraT(buffers.input, weights.gate, a0, a1, 0, MOE_TRELLIS_GATHER);
+  pass(weights.gate, weights.up, 0, scratch.expertIntermediate, offsetof(MoeTileCount, gate_up_grid), b0, b1);
   rotate(scratch.expertIntermediate, weights.down, 2, MOE_TRELLIS_SWIGLU);
-  pass(weights.down, weights.down, 2, scratch.expertOutput, offsetof(MoeTileCount, down_grid));
+  loraT(scratch.expertIntermediate, weights.down, downA, spare, 2, MOE_TRELLIS_SWIGLU);
+  pass(weights.down, weights.down, 2, scratch.expertOutput, offsetof(MoeTileCount, down_grid), downB, spare);
 }
 
 // A resident block's passes on int8 activations (MoeConfig::int8Passes):
